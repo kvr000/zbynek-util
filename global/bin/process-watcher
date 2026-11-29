@@ -5,6 +5,7 @@
 #
 # Author: Zbynek Vyskovsky, https://github.com/kvr000/zbynek-util/
 
+from __future__ import annotations
 import argparse
 import heapq
 import itertools
@@ -200,14 +201,110 @@ def read_specification(spec_path: str, properties_path: Optional[str]) -> Specif
 # Process control
 # ---------------------------------------------------------------------------
 
+# Reentrancy safe Signal handling. The handler is noted and invoked later when explicitly allowed
+class SignalProcessor:
+    wakeEvent: threading.Event = None
+
+    pending_signals: bytearray = bytearray(signal.NSIG)
+    signal_handlers: dict[int, Callable[[int], None]] = dict()
+    signalled: bool = False
+
+    @staticmethod
+    def tryRegisterHandler(name: str, handler: Callable[[int], None]) -> bool:
+        try:
+            signo: int = getattr(signal.Signals, "SIG" + name)
+            SignalProcessor.signal_handlers[signo] = handler
+            def sigHandler(signo, none):
+                SignalProcessor.signalled = True
+                SignalProcessor.pending_signals[signo] = 1
+                SignalProcessor.wakeEvent.set()
+            signal.signal(signo, sigHandler)
+            return True
+        except:
+            return False
+
+    @staticmethod
+    def review() -> None:
+        if not SignalProcessor.signalled:
+            return
+        SignalProcessor.signalled = False
+        exceptions = []
+        for signo, handler in SignalProcessor.signal_handlers.items():
+            if SignalProcessor.pending_signals[signo]:
+                SignalProcessor.pending_signals[signo] = 0
+                try:
+                    handler(signo)
+                except BaseException as ex:
+                    exceptions.append(ex)
+
+        if len(exceptions) == 1:
+            raise exceptions[0]
+        elif exceptions:
+            raise BaseExceptionGroup("Errors occurred in signal handlers", exceptions)
+
+
+class ProcessExecutor:
+    pids: dict[int, TaskHandle] = {}
+
+    @staticmethod
+    def installChld() -> bool:
+        try:
+            if sys.platform == "win32":
+                return False
+            _ = os.WNOHANG
+            _ = os.waitpid
+            return SignalProcessor.tryRegisterHandler("CHLD", lambda signo: ProcessExecutor.sigchldHandler(signo))
+        except:
+            return False
+
+    installed_signal = installChld()
+
+    @staticmethod
+    def sigchldHandler(sig: int) -> None:
+        while True:
+            try:
+                pid, exit = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                # No child processes exist at all (all have been reaped)
+                break
+            if not pid:
+                break
+            ProcessExecutor.reviewPidExit(pid, exit)
+
+    @staticmethod
+    def reviewPidExit(pid, exit) -> None:
+        taskHandle = ProcessExecutor.pids.get(pid)
+        #log.info(f"Process signal: pid={pid} signal={exit}")
+        if taskHandle is not None:
+            del ProcessExecutor.pids[pid]
+            if os.WIFEXITED(exit):
+                taskHandle.on_exitCode(os.WEXITSTATUS(exit) & 0xffffffff)
+            elif os.WIFSIGNALED(exit):
+                taskHandle.on_exitSignal(os.WTERMSIG(exit))
+
+    @staticmethod
+    def watchTaskHandle(taskHandle: TaskHandle) -> None:
+        ProcessExecutor.pids[taskHandle.process.pid] = taskHandle
+
+        if not ProcessExecutor.installed_signal:
+            def wait():
+                # Windows has no signals: negative or large values are plain exit codes
+                exit = taskHandle.process.wait()
+                taskHandle.on_exitCode(exit & 0xffffffff)
+
+            threading.Thread(target=wait, name="wait-exit-"+str(taskHandle.process.pid), daemon=True).start()
+
+
 class TaskHandle:
     """Running process, allows controlling it."""
+    on_exit: Callable[[], None]
 
     def __init__(self, command: list[str]):
         self.exit_code: Optional[int] = None
         self.error: Optional[BaseException] = None
         self.finished = False
         self.process: Optional[subprocess.Popen] = None
+        self.on_exit = lambda: None
         try:
             # stdout and stderr are inherited
             self.process = subprocess.Popen(command)
@@ -223,16 +320,21 @@ class TaskHandle:
 
     def watch_exit(self, on_exit: Callable[[], None]) -> None:
         """Calls on_exit (from a helper thread) once the process finished or failed to start."""
+        self.on_exit = on_exit
         if self.process is None:
-            on_exit()
+            self.on_exit()
             return
+        ProcessExecutor.watchTaskHandle(self)
 
-        def wait() -> None:
-            self.exit_code = self.process.wait()
-            self.finished = True
-            on_exit()
+    def on_exitCode(self, exit):
+        self.exit_code = exit
+        self.finished = True
+        self.on_exit()
 
-        threading.Thread(target=wait, name="wait-exit", daemon=True).start()
+    def on_exitSignal(self, signal):
+        self.exit_code = -signal
+        self.finished = True
+        self.on_exit()
 
     def terminate(self) -> None:
         if self.process is not None and self.process.poll() is None:
@@ -300,18 +402,22 @@ class Watcher:
         self.events: queue.SimpleQueue = queue.SimpleQueue()
         self.reload_pending = False
         self.apply_specification(specification, initial=True)
+        self.wakeEvent = threading.Event()
 
     # -- scheduling ---------------------------------------------------------
 
     def schedule(self, delay_s: float, fn: Callable[[], None]) -> None:
         heapq.heappush(self.timers, (time.monotonic() + delay_s, next(self.counter), fn))
+        self.wakeEvent.set()
 
     def post(self, event: Callable[[], None]) -> None:
         """Queues the event to run in the main loop, safe to call from any thread and from signal handlers."""
         self.events.put(event)
+        self.wakeEvent.set()
 
     def request_review(self) -> None:
         self.need_review = True
+        self.wakeEvent.set()
 
     def cancel(self) -> None:
         if self.cancelling:
@@ -328,18 +434,25 @@ class Watcher:
     # -- main loop ----------------------------------------------------------
 
     def run(self) -> None:
+        SignalProcessor.wakeEvent = self.wakeEvent
         while True:
+            SignalProcessor.review()
             self.handle_review()
             if self.is_finished():
                 return
-            timeout = max(0.0, self.timers[0][0] - time.monotonic()) if self.timers else None
             try:
-                self.events.get(timeout=timeout)()
+                while True:
+                    self.events.get_nowait()()
             except queue.Empty:
                 pass
-            now = time.monotonic()
-            while self.timers and self.timers[0][0] <= now:
-                heapq.heappop(self.timers)[2]()
+            while True:
+                timeout = max(0.0, self.timers[0][0] - time.monotonic()) if self.timers else None
+                if timeout is not None and timeout <= 0:
+                    heapq.heappop(self.timers)[2]()
+                else:
+                    self.wakeEvent.wait(timeout)
+                    self.wakeEvent.clear()
+                    break
 
     # -- steps --------------------------------------------------------------
 
@@ -502,7 +615,7 @@ class Main:
             ns = parser.parse_args(args)
         except SystemExit as ex:
             # argparse exits with 2 on invalid usage; 0 (help) is kept
-            return 122 if ex.code == 2 else ex.code
+            return ex.code and 122
 
         if ns.doc:
             sys.stdout.write(DOC)
@@ -528,7 +641,7 @@ class Main:
             specification = read_specification(self.spec, self.properties)
         except Exception as ex:  # noqa
             log.error("Failed to read specification: %s", ex)
-            return 1
+            return 123
 
         pid_path = Path(self.pid_file) if self.pid_file is not None else None
         if pid_path is not None:
@@ -543,21 +656,22 @@ class Main:
                     log.warning("Failed to delete PID file %s: %s", pid_path, ex)
 
     def install_signals(self) -> None:
-        for name in ("SIGTERM", "SIGINT", "SIGHUP"):
-            sig = getattr(signal, name, None)
-            if sig is None:
-                log.warning("%s signal handler not installed: not supported on this platform", name)
-                continue
+        for name in ("TERM", "INT"):
             # handlers only post an event, the work is done in the main loop
-            signal.signal(sig, lambda signum, frame: self.watcher.post(lambda: self.handle_signal(signum)))
+            if not SignalProcessor.tryRegisterHandler(name, lambda signum: self.watcher.post(lambda: self.handle_term(signum))):
+                log.warning("%s signal handler not installed: not supported on this platform", name)
+        for name in ["HUP"]:
+            # handlers only post an event, the work is done in the main loop
+            if not SignalProcessor.tryRegisterHandler(name, lambda signum: self.watcher.post(lambda: self.handle_hup(signum))):
+                log.warning("%s signal handler not installed: not supported on this platform", name)
 
-    def handle_signal(self, signum: int) -> None:
-        if signum == getattr(signal, "SIGHUP", None):
-            log.info("Got HUP signal")
-            self.reload_specification(1, 1)
-        else:
-            log.info("Got %s signal", signal.Signals(signum).name[3:])
-            self.watcher.cancel()
+    def handle_term(self, signum: int) -> None:
+        log.info("Got %s signal", signal.Signals(signum).name[3:])
+        self.watcher.cancel()
+
+    def handle_hup(self, signum: int) -> None:
+        log.info("Got HUP signal")
+        self.reload_specification(1, 1)
 
     def start_file_observer(self):
         """Watches the directories of the configuration files using native file events (inotify etc.)."""
@@ -622,4 +736,8 @@ class Main:
 
 
 if __name__ == "__main__":
-    sys.exit(Main().run(sys.argv[1:]))
+    try:
+        sys.exit(Main().run(sys.argv[1:]))
+    except Exception as ex:
+        print(ex, file=sys.stderr)
+        sys.exit(123)

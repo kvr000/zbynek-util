@@ -46,7 +46,9 @@ trailing commas are allowed), with top-level `processes` (and optional `properti
 following attributes of each process:
 
 - command:         command to run, as list
-- shellCommand:    command to run via shell (sh -c / cmd /c), alternative to `command`
+- shellCommand:    command to run via shell (sh -c / cmd /c), alternative to `command`, recommended to use exec command
+- spaceCommand:    command to run directly (no shell), alternative to `command`, given as a string split on whitespace
+                   into arguments; no quoting, escaping or expansion of any kind is supported
 - startTimeMs:     time the process needs to initialize, so processing the tree can continue (default 4000)
 - restartDelayMs:  minimal interval from last start to attempt to restart the process (default 10000)
 - terminateTimeMs: time between SIGTERM and SIGKILL (default 10000)
@@ -55,6 +57,9 @@ following attributes of each process:
 - disableOs:       list of OS names (Linux, Mac OS X, Windows 10...) the process is disabled on
 - disableFile:     file whose existence disables the process
 - dependencies:    list of processes that must be up before this process is started
+
+When none of command, shellCommand and spaceCommand is specified, `dependencies` are required and the process is a dummy: nothing is
+run, it is considered up while all its dependencies are up. It allows declaring a named group of dependencies.
 - notify:          `systemdNotify` to wait for systemd-style readiness notification (sd_notify, READY=1) of the
                    process, instead of waiting the whole startTimeMs; no other value is accepted
 - notifyTimeoutMs: time to wait for the readiness notification before restarting the process (default 30000),
@@ -150,6 +155,7 @@ class ProcessSpec(BaseModel):
 
     command: Optional[tuple[str, ...]] = None
     shellCommand: Optional[str] = None
+    spaceCommand: Optional[str] = None
     startTimeMs: int = Field(4_000, strict=True, ge=0)
     restartDelayMs: int = Field(10_000, strict=True, ge=0)
     terminateTimeMs: int = Field(10_000, strict=True, ge=0)
@@ -163,11 +169,22 @@ class ProcessSpec(BaseModel):
 
     @model_validator(mode="after")
     def check_consistency(self) -> "ProcessSpec":
-        if (self.command is None) == (self.shellCommand is None):
-            raise ValueError("only one of command and shellCommand may be specified")
+        if sum(v is not None for v in (self.command, self.shellCommand, self.spaceCommand)) > 1:
+            raise ValueError("only one of command, shellCommand and spaceCommand may be specified")
+        if self.spaceCommand is not None and not self.spaceCommand.split():
+            raise ValueError("spaceCommand must not be blank")
+        if self.is_dummy():
+            if not self.dependencies:
+                raise ValueError("one of command, shellCommand, spaceCommand and dependencies must be specified")
+            if self.notify is not None:
+                raise ValueError("notify requires command, shellCommand or spaceCommand")
         if self.notifyTimeoutMs is not None and self.notify is None:
             raise ValueError("notifyTimeoutMs requires notify")
         return self
+
+    def is_dummy(self) -> bool:
+        """Process that is not run, only declaring dependencies."""
+        return self.command is None and self.shellCommand is None and self.spaceCommand is None
 
     @staticmethod
     def from_json(name: str, data: Any) -> "ProcessSpec":
@@ -523,7 +540,12 @@ class Watcher:
         state.handle = handle
         state.status = STARTING
         state.last_start = self.loop.time()
-        command = list(spec.command) if spec.command is not None else TaskHandle.shell_command_line(spec.shellCommand)
+        if spec.command is not None:
+            command = list(spec.command)
+        elif spec.spaceCommand is not None:
+            command = spec.spaceCommand.split()
+        else:
+            command = TaskHandle.shell_command_line(spec.shellCommand)
         notify_path = self.notify_path(state) if spec.notify == SYSTEMD_NOTIFY else None
         handle.task = self.loop.create_task(self.watch_process(state, handle, command, notify_path))
         if notify_path is not None:
@@ -601,6 +623,8 @@ class Watcher:
             return
         if "STATUS" in fields:
             log.info("Process status: process=%s status=%s", state.id, fields["STATUS"])
+        if "ERRNO" in fields:
+            log.info("Process errno: process=%s errno=%s", state.id, fields["ERRNO"])
         if fields.get("STOPPING") == "1":
             log.info("Process stopping: process=%s", state.id)
         if fields.get("READY") == "1":
@@ -644,15 +668,28 @@ class Watcher:
             state.desired = RUNNING
         self.request_review()
 
+    def dependencies_up(self, state: ProcessState) -> bool:
+        return all(
+            self.processes[dep].is_up() if dep in self.processes else True
+            for dep in state.process.dependencies
+        )
+
+    def review_dummy(self, state: ProcessState) -> None:
+        """Dummy process is up exactly while its dependencies are."""
+        status = RUNNING if not self.cancelling and self.dependencies_up(state) else STOPPED
+        if state.status != status:
+            state.status = status
+            log.info("Dummy process %s: process=%s", "up" if status == RUNNING else "down", state.id)
+            self.request_review()
+
     def handle_review(self) -> None:
         for state in list(self.processes.values()):
-            if state.desired == RUNNING:
+            if state.desired == RUNNING and state.process.is_dummy():
+                self.review_dummy(state)
+            elif state.desired == RUNNING:
                 if self.cancelling or state.handle is not None:
                     continue
-                if not all(
-                    self.processes[dep].is_up() if dep in self.processes else True
-                    for dep in state.process.dependencies
-                ):
+                if not self.dependencies_up(state):
                     continue
                 if state.last_start is not None:
                     delay = state.last_start + state.process.restartDelayMs / 1000 - self.loop.time()
@@ -662,6 +699,9 @@ class Watcher:
                 self.run_process(state)
             elif state.desired in (DISABLED, STOPPED, REMOVE, RESTART):
                 if state.handle is None:
+                    if state.status in (STARTING, RUNNING):
+                        # dummy process
+                        state.status = STOPPED
                     if state.desired == DISABLED:
                         state.status = DISABLED
                     elif state.desired == REMOVE:

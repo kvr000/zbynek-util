@@ -7,26 +7,33 @@
 
 from __future__ import annotations
 import argparse
-import heapq
+import asyncio
 import itertools
 import logging
 import os
 import platform
-import queue
 import re
+import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
-import threading
-import time
-from dataclasses import dataclass, field
+import tempfile
+import warnings
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 try:
     import json5
 except ImportError:
     sys.exit("process-watcher: missing dependency json5, install it with: pip install json5")
+
+try:
+    from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+except ImportError:
+    sys.exit("process-watcher: missing dependency pydantic, install it with: pip install pydantic")
 
 
 DOC = """\
@@ -48,8 +55,25 @@ following attributes of each process:
 - disableOs:       list of OS names (Linux, Mac OS X, Windows 10...) the process is disabled on
 - disableFile:     file whose existence disables the process
 - dependencies:    list of processes that must be up before this process is started
+- notify:          `systemdNotify` to wait for systemd-style readiness notification (sd_notify, READY=1) of the
+                   process, instead of waiting the whole startTimeMs; no other value is accepted
+- notifyTimeoutMs: time to wait for the readiness notification before restarting the process (default 30000),
+                   only valid with `notify`; startTimeMs is used only where notification is not supported
+
+With `notify: "systemdNotify"`, the process gets NOTIFY_SOCKET environment variable pointing to the watcher's
+unix datagram socket (a single one for all processes) and is considered started as soon as it sends READY=1
+(sd_notify(3)), so processes depending on it can start immediately. Senders are authenticated by their PID
+(SCM_CREDENTIALS): messages are accepted only from the started process or, when it is still alive, from its
+descendant (a shell wrapper, for example). notifyTimeoutMs acts as a timeout: when no readiness is received in
+time, the process is terminated and restarted (after restartDelayMs). STATUS= and STOPPING=1 are logged.
+Supported on Linux only, elsewhere or with --no-notify the process is handled as without `notify`: startTimeMs
+is waited for and the process is then considered started.
 
 Signals: TERM and INT terminate all processes and exit, HUP reloads the specification.
+
+On Windows, TERM is replaced by Ctrl+C / Ctrl+Break in the watcher's console and HUP is not available.
+The processes are started in their own process group and asked to stop by CTRL_BREAK_EVENT, being
+terminated forcefully after terminateTimeMs (or immediately, if CTRL_BREAK_EVENT cannot be sent).
 
 Example:
 
@@ -64,6 +88,8 @@ Example:
 """
 
 log = logging.getLogger("process-watcher")
+
+SYSTEMD_NOTIFY = "systemdNotify"
 
 AUTO_RELOAD_ATTEMPTS = 5
 RELOAD_RETRY_DELAY_S = 0.5
@@ -117,66 +143,77 @@ def load_properties(path: str) -> dict[str, str]:
     return result
 
 
-@dataclass(frozen=True)
-class ProcessSpec:
-    command: Optional[tuple[str, ...]] = None
-    shell_command: Optional[str] = None
-    start_time_ms: int = 4_000
-    restart_delay_ms: int = 10_000
-    terminate_time_ms: int = 10_000
-    disabled: bool = False
-    disable_property: Optional[str] = None
-    disable_os: Optional[tuple[str, ...]] = None
-    disable_file: Optional[str] = None
-    dependencies: tuple[str, ...] = ()
+class ProcessSpec(BaseModel):
+    """Process description, field names are the keys of the JSON specification."""
 
-    _FIELDS = {
-        "command": "command", "shellCommand": "shell_command", "startTimeMs": "start_time_ms",
-        "restartDelayMs": "restart_delay_ms", "terminateTimeMs": "terminate_time_ms",
-        "disabled": "disabled", "disableProperty": "disable_property", "disableOs": "disable_os",
-        "disableFile": "disable_file", "dependencies": "dependencies",
-    }
+    model_config = ConfigDict(frozen=True, extra="forbid", coerce_numbers_to_str=True)
+
+    command: Optional[tuple[str, ...]] = None
+    shellCommand: Optional[str] = None
+    startTimeMs: int = Field(4_000, strict=True, ge=0)
+    restartDelayMs: int = Field(10_000, strict=True, ge=0)
+    terminateTimeMs: int = Field(10_000, strict=True, ge=0)
+    disabled: bool = False
+    disableProperty: Optional[str] = None
+    disableOs: Optional[tuple[str, ...]] = None
+    disableFile: Optional[str] = None
+    dependencies: tuple[str, ...] = ()
+    notify: Optional[Literal["systemdNotify"]] = None
+    notifyTimeoutMs: Optional[int] = Field(None, strict=True, ge=0)
+
+    @model_validator(mode="after")
+    def check_consistency(self) -> "ProcessSpec":
+        if (self.command is None) == (self.shellCommand is None):
+            raise ValueError("only one of command and shellCommand may be specified")
+        if self.notifyTimeoutMs is not None and self.notify is None:
+            raise ValueError("notifyTimeoutMs requires notify")
+        return self
 
     @staticmethod
     def from_json(name: str, data: Any) -> "ProcessSpec":
         if not isinstance(data, dict):
             raise ValueError(f"Process {name} must be an object")
-        kwargs: dict[str, Any] = {}
-        for key, value in data.items():
-            if key not in ProcessSpec._FIELDS:
-                raise ValueError(f"Process {name}: unknown attribute {key}")
-            attr = ProcessSpec._FIELDS[key]
-            if attr in ("command", "disable_os", "dependencies"):
-                if value is None:
-                    continue
-                if not isinstance(value, list):
-                    raise ValueError(f"Process {name}: {key} must be a list")
-                value = tuple(str(v) for v in value)
-            elif attr in ("start_time_ms", "restart_delay_ms", "terminate_time_ms"):
-                if isinstance(value, bool) or not isinstance(value, (int, float)):
-                    raise ValueError(f"Process {name}: {key} must be a number")
-                value = int(value)
-            elif attr == "disabled":
-                value = bool(value)
-            elif value is not None:
-                value = str(value)
-            kwargs[attr] = value
-        spec = ProcessSpec(**kwargs)
-        if (spec.command is None) == (spec.shell_command is None):
-            raise ValueError(f"Process {name}: only one of command and shellCommand may be specified")
-        if spec.start_time_ms < 0:
-            raise ValueError(f"Process {name}: startTimeMs must be non-negative")
-        if spec.restart_delay_ms < 0:
-            raise ValueError(f"Process {name}: restartDelayMs must be non-negative")
-        if spec.terminate_time_ms < 0:
-            raise ValueError(f"Process {name}: terminateTimeMs must be non-negative")
-        return spec
+        try:
+            # null is the same as not specified
+            return ProcessSpec.model_validate({k: v for k, v in data.items() if v is not None})
+        except ValidationError as ex:
+            raise ValueError(f"Process {name}: " + "; ".join(
+                ".".join(str(part) for part in err["loc"]) + ": " + err["msg"].removeprefix("Value error, ") if err["loc"] else err["msg"].removeprefix("Value error, ")
+                for err in ex.errors()
+            )) from None
 
 
 @dataclass(frozen=True)
 class Specification:
     processes: dict[str, ProcessSpec]
     properties: dict[str, str]
+
+
+def check_dependency_cycles(processes: dict[str, ProcessSpec]) -> None:
+    """Raises ValueError describing the cycle if the dependencies of the processes are cyclic."""
+    done: set[str] = set()
+    for root in processes:
+        if root in done:
+            continue
+        path: list[str] = [root]
+        on_path = {root}
+        iters = [iter(processes[root].dependencies)]
+        while iters:
+            dep = next(iters[-1], None)
+            if dep is None:
+                iters.pop()
+                finished = path.pop()
+                on_path.discard(finished)
+                done.add(finished)
+                continue
+            if dep in on_path:
+                cycle = path[path.index(dep):] + [dep]
+                raise ValueError("Cyclic dependencies: " + " -> ".join(cycle))
+            if dep in done or dep not in processes:
+                continue
+            path.append(dep)
+            on_path.add(dep)
+            iters.append(iter(processes[dep].dependencies))
 
 
 def read_specification(spec_path: str, properties_path: Optional[str]) -> Specification:
@@ -191,6 +228,7 @@ def read_specification(spec_path: str, properties_path: Optional[str]) -> Specif
         name: ProcessSpec.from_json(name, value)
         for name, value in (data.get("processes") or {}).items()
     }
+    check_dependency_cycles(processes)
     properties = {k: str(v) for k, v in (data.get("properties") or {}).items()}
     if properties_path is not None:
         properties = load_properties(properties_path)
@@ -201,148 +239,165 @@ def read_specification(spec_path: str, properties_path: Optional[str]) -> Specif
 # Process control
 # ---------------------------------------------------------------------------
 
-# Reentrancy safe Signal handling. The handler is noted and invoked later when explicitly allowed
-class SignalProcessor:
-    wakeEvent: threading.Event = None
+IS_WINDOWS = sys.platform == "win32"
 
-    pending_signals: bytearray = bytearray(signal.NSIG)
-    signal_handlers: dict[int, Callable[[int], None]] = dict()
-    signalled: bool = False
 
-    @staticmethod
-    def tryRegisterHandler(name: str, handler: Callable[[int], None]) -> bool:
+class NotifyReceiver:
+    """
+    Receives sd_notify(3) messages on a single private unix datagram socket, together with the PID of the sender
+    as verified by the kernel (SCM_CREDENTIALS).
+
+    Messages are handed over, as sender PID and parsed dict, to `on_message`, called from the event loop.
+    """
+
+    DEFAULT_TIMEOUT_MS = 30_000
+    SUPPORTED = sys.platform.startswith("linux")
+    CREDENTIALS_SIZE = struct.calcsize("3i")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, on_message: Callable[[int, dict[str, str]], None]) -> None:
+        self.loop = loop
+        self.on_message = on_message
+        self.directory = tempfile.mkdtemp(prefix="pw-notify-")  # mode 0700
+        self.path = os.path.join(self.directory, "notify")
+        self.sock: Optional[socket.socket] = None
         try:
-            signo: int = getattr(signal.Signals, "SIG" + name)
-            SignalProcessor.signal_handlers[signo] = handler
-            def sigHandler(signo, none):
-                SignalProcessor.signalled = True
-                SignalProcessor.pending_signals[signo] = 1
-                SignalProcessor.wakeEvent.set()
-            signal.signal(signo, sigHandler)
-            return True
-        except:
-            return False
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            self.sock.bind(self.path)
+            self.sock.setblocking(False)
+            loop.add_reader(self.sock.fileno(), self.on_readable)
+        except BaseException:
+            self.close()
+            raise
 
-    @staticmethod
-    def review() -> None:
-        if not SignalProcessor.signalled:
-            return
-        SignalProcessor.signalled = False
-        exceptions = []
-        for signo, handler in SignalProcessor.signal_handlers.items():
-            if SignalProcessor.pending_signals[signo]:
-                SignalProcessor.pending_signals[signo] = 0
-                try:
-                    handler(signo)
-                except BaseException as ex:
-                    exceptions.append(ex)
-
-        if len(exceptions) == 1:
-            raise exceptions[0]
-        elif exceptions:
-            raise BaseExceptionGroup("Errors occurred in signal handlers", exceptions)
-
-
-class ProcessExecutor:
-    pids: dict[int, TaskHandle] = {}
-
-    @staticmethod
-    def installChld() -> bool:
-        try:
-            if sys.platform == "win32":
-                return False
-            _ = os.WNOHANG
-            _ = os.waitpid
-            return SignalProcessor.tryRegisterHandler("CHLD", lambda signo: ProcessExecutor.sigchldHandler(signo))
-        except:
-            return False
-
-    installed_signal = installChld()
-
-    @staticmethod
-    def sigchldHandler(sig: int) -> None:
-        while True:
+    def on_readable(self) -> None:
+        while self.sock is not None:
             try:
-                pid, exit = os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:
-                # No child processes exist at all (all have been reaped)
-                break
-            if not pid:
-                break
-            ProcessExecutor.reviewPidExit(pid, exit)
+                data, ancillary, _flags, _addr = self.sock.recvmsg(65536, socket.CMSG_SPACE(self.CREDENTIALS_SIZE))
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError as ex:
+                log.warning("Failed to receive notification: %s", ex)
+                return
+            pid = None
+            for level, kind, cdata in ancillary:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS and len(cdata) >= self.CREDENTIALS_SIZE:
+                    pid = struct.unpack("3i", cdata[:self.CREDENTIALS_SIZE])[0]
+            if pid is None:
+                log.warning("Ignoring notification without sender credentials")
+                continue
+            fields: dict[str, str] = {}
+            for line in data.decode("utf-8", errors="replace").split("\n"):
+                key, sep, value = line.partition("=")
+                if sep and key:
+                    fields[key] = value
+            if fields:
+                self.on_message(pid, fields)
 
-    @staticmethod
-    def reviewPidExit(pid, exit) -> None:
-        taskHandle = ProcessExecutor.pids.get(pid)
-        #log.info(f"Process signal: pid={pid} signal={exit}")
-        if taskHandle is not None:
-            del ProcessExecutor.pids[pid]
-            if os.WIFEXITED(exit):
-                taskHandle.on_exitCode(os.WEXITSTATUS(exit) & 0xffffffff)
-            elif os.WIFSIGNALED(exit):
-                taskHandle.on_exitSignal(os.WTERMSIG(exit))
+    def close(self) -> None:
+        sock, self.sock = self.sock, None
+        if sock is not None:
+            try:
+                self.loop.remove_reader(sock.fileno())
+            except (ValueError, OSError):
+                pass
+            sock.close()
+        shutil.rmtree(self.directory, ignore_errors=True)
 
-    @staticmethod
-    def watchTaskHandle(taskHandle: TaskHandle) -> None:
-        ProcessExecutor.pids[taskHandle.process.pid] = taskHandle
 
-        if not ProcessExecutor.installed_signal:
-            def wait():
-                # Windows has no signals: negative or large values are plain exit codes
-                exit = taskHandle.process.wait()
-                taskHandle.on_exitCode(exit & 0xffffffff)
-
-            threading.Thread(target=wait, name="wait-exit-"+str(taskHandle.process.pid), daemon=True).start()
+def parent_pid(pid: int) -> Optional[int]:
+    """Returns parent PID of the process (Linux), None if not available."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            stat = f.read().decode("utf-8", errors="replace")
+        # the command name is in parentheses and may contain anything
+        return int(stat[stat.rindex(")") + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 class TaskHandle:
-    """Running process, allows controlling it."""
-    on_exit: Callable[[], None]
+    """Running process, allows controlling it. Used only from the event loop thread."""
 
-    def __init__(self, command: list[str]):
+    def __init__(self) -> None:
         self.exit_code: Optional[int] = None
         self.error: Optional[BaseException] = None
         self.finished = False
-        self.process: Optional[subprocess.Popen] = None
-        self.on_exit = lambda: None
-        try:
-            # stdout and stderr are inherited
-            self.process = subprocess.Popen(command)
-        except BaseException as ex:  # noqa
-            self.error = ex
-            self.finished = True
+        self.process: Optional[asyncio.subprocess.Process] = None
+        self.kill_timer: Optional[asyncio.TimerHandle] = None
+        self.task: Optional[asyncio.Task] = None  # kept to make sure it is not garbage collected while running
+        # requests made while the process is still being spawned
+        self._terminate_requested = False
+        self._kill_requested = False
 
     @staticmethod
-    def shell(command: str) -> "TaskHandle":
+    def shell_command_line(command: str) -> list[str]:
         if platform.system() == "Windows":
-            return TaskHandle(["cmd", "/c", command])
-        return TaskHandle(["sh", "-c", command])
+            return ["cmd", "/c", command]
+        return ["sh", "-c", command]
 
-    def watch_exit(self, on_exit: Callable[[], None]) -> None:
-        """Calls on_exit (from a helper thread) once the process finished or failed to start."""
-        self.on_exit = on_exit
-        if self.process is None:
-            self.on_exit()
+    async def run(self, command: list[str], on_started: Callable[[], None], notify_path: Optional[str] = None) -> None:
+        """
+        Starts the process and waits for it to finish. Never raises, failures are stored in `error`.
+
+        With `notify_path`, the process is given it as NOTIFY_SOCKET.
+        """
+        try:
+            # stdin, stdout and stderr are inherited
+            kwargs: dict[str, Any] = {}
+            if notify_path is not None:
+                kwargs["env"] = {**os.environ, "NOTIFY_SOCKET": notify_path}
+            if IS_WINDOWS:
+                # own process group, so CTRL_BREAK_EVENT can be sent to the process only
+                kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            self.process = await asyncio.create_subprocess_exec(*command, **kwargs)
+        except (OSError, ValueError) as ex:
+            self.error = ex
+            self.finished = True
             return
-        ProcessExecutor.watchTaskHandle(self)
-
-    def on_exitCode(self, exit):
-        self.exit_code = exit
+        on_started()
+        if self._kill_requested:
+            self.kill()
+        elif self._terminate_requested:
+            self.terminate()
+        exit_code = await self.process.wait()
+        # Windows has no signals: negative or large values are plain exit codes
+        self.exit_code = exit_code & 0xffffffff if IS_WINDOWS else exit_code
         self.finished = True
-        self.on_exit()
 
-    def on_exitSignal(self, signal):
-        self.exit_code = -signal
-        self.finished = True
-        self.on_exit()
+    def is_running(self) -> bool:
+        return self.process is not None and self.process.returncode is None
 
     def terminate(self) -> None:
-        if self.process is not None and self.process.poll() is None:
-            self.process.terminate()
+        """Asks the process to terminate: SIGTERM, on Windows CTRL_BREAK_EVENT."""
+        if self.process is None:
+            self._terminate_requested = True
+            return
+        if not self.is_running():
+            return
+        try:
+            if IS_WINDOWS:
+                try:
+                    # the process is the leader of its own group, the group id is the pid
+                    os.kill(self.process.pid, signal.CTRL_BREAK_EVENT)
+                except OSError:
+                    # no shared console or gone already, there is no gentler way
+                    self.process.terminate()
+            else:
+                self.process.terminate()
+        except ProcessLookupError:
+            pass
 
     def kill(self) -> None:
-        if self.process is not None and self.process.poll() is None:
+        if self.process is None:
+            self._kill_requested = True
+            return
+        if not self.is_running():
+            return
+        try:
             self.process.kill()
+        except ProcessLookupError:
+            pass
 
 
 STOPPED = "STOPPED"
@@ -387,37 +442,38 @@ class Watcher:
     """
     Runs the process tree and keeps it in the desired state.
 
-    Event driven: the loop in run() sleeps until an event is posted (process exit, signal, file change) or
-    the next timer is due. All state is touched only from that loop; other threads and signal handlers
-    only call post().
+    Runs on the asyncio event loop: all state is touched only from the loop thread, other threads
+    (file observer) only call post().
     """
 
-    def __init__(self, specification: Specification):
+    def __init__(self, specification: Specification, notify_enabled: bool = True):
+        self.loop = asyncio.get_running_loop()
+        self.notify_enabled = notify_enabled
         self.properties = specification.properties
         self.processes: dict[str, ProcessState] = {}
-        self.timers: list[tuple[float, int, Callable[[], None]]] = []
-        self.counter = itertools.count()
-        self.need_review = True
         self.cancelling = False
-        self.events: queue.SimpleQueue = queue.SimpleQueue()
+        self.review_scheduled = False
         self.reload_pending = False
-        self.apply_specification(specification, initial=True)
-        self.wakeEvent = threading.Event()
+        self.failing = False
+        self.notify_receiver: Optional[NotifyReceiver] = None
+        self.notify_pids: dict[int, tuple[ProcessState, TaskHandle]] = {}
+        self.done: asyncio.Future[None] = self.loop.create_future()
+        self.apply_specification(specification)
 
     # -- scheduling ---------------------------------------------------------
 
-    def schedule(self, delay_s: float, fn: Callable[[], None]) -> None:
-        heapq.heappush(self.timers, (time.monotonic() + delay_s, next(self.counter), fn))
-        self.wakeEvent.set()
+    def schedule(self, delay_s: float, fn: Callable[[], None]) -> asyncio.TimerHandle:
+        return self.loop.call_later(delay_s, fn)
 
     def post(self, event: Callable[[], None]) -> None:
-        """Queues the event to run in the main loop, safe to call from any thread and from signal handlers."""
-        self.events.put(event)
-        self.wakeEvent.set()
+        """Queues the event to run in the loop, safe to call from any thread."""
+        self.loop.call_soon_threadsafe(event)
 
     def request_review(self) -> None:
-        self.need_review = True
-        self.wakeEvent.set()
+        """Schedules a single review of the processes, however many times requested meanwhile."""
+        if not self.review_scheduled and not self.done.done():
+            self.review_scheduled = True
+            self.loop.call_soon(self.review)
 
     def cancel(self) -> None:
         if self.cancelling:
@@ -428,44 +484,92 @@ class Watcher:
                 state.desired = STOPPED
         self.request_review()
 
+    def fail(self) -> None:
+        """Shuts down after an internal error: terminates the processes, giving up after their termination time."""
+        if self.failing:
+            return
+        self.failing = True
+        self.cancel()
+        grace_s = max((s.process.terminateTimeMs for s in self.processes.values()), default=0) / 1000 + 5
+        self.schedule(grace_s, self.give_up)
+
+    def give_up(self) -> None:
+        if self.done.done():
+            return
+        log.error("Processes did not stop after the internal error, giving up")
+        for state in self.processes.values():
+            if state.handle is not None:
+                state.handle.kill()
+        self.done.set_result(None)
+
     def is_finished(self) -> bool:
         return self.cancelling and all(s.is_down() for s in self.processes.values())
 
-    # -- main loop ----------------------------------------------------------
-
-    def run(self) -> None:
-        SignalProcessor.wakeEvent = self.wakeEvent
-        while True:
-            SignalProcessor.review()
-            self.handle_review()
-            if self.is_finished():
-                return
-            try:
-                while True:
-                    self.events.get_nowait()()
-            except queue.Empty:
-                pass
-            while True:
-                timeout = max(0.0, self.timers[0][0] - time.monotonic()) if self.timers else None
-                if timeout is not None and timeout <= 0:
-                    heapq.heappop(self.timers)[2]()
-                else:
-                    self.wakeEvent.wait(timeout)
-                    self.wakeEvent.clear()
-                    break
+    async def run(self) -> None:
+        self.request_review()
+        await self.done
 
     # -- steps --------------------------------------------------------------
 
+    def review(self) -> None:
+        self.review_scheduled = False
+        self.handle_review()
+        if self.is_finished() and not self.done.done():
+            self.done.set_result(None)
+
     def run_process(self, state: ProcessState) -> None:
         spec = state.process
-        handle = TaskHandle(list(spec.command)) if spec.command is not None else TaskHandle.shell(spec.shell_command)
+        handle = TaskHandle()
         state.handle = handle
         state.status = STARTING
-        state.last_start = time.monotonic()
-        if handle.error is None:
+        state.last_start = self.loop.time()
+        command = list(spec.command) if spec.command is not None else TaskHandle.shell_command_line(spec.shellCommand)
+        notify_path = self.notify_path(state) if spec.notify == SYSTEMD_NOTIFY else None
+        handle.task = self.loop.create_task(self.watch_process(state, handle, command, notify_path))
+        if notify_path is not None:
+            timeout_ms = spec.notifyTimeoutMs if spec.notifyTimeoutMs is not None else NotifyReceiver.DEFAULT_TIMEOUT_MS
+        else:
+            timeout_ms = spec.startTimeMs
+        self.schedule(timeout_ms / 1000, lambda: self.handle_start_timeout(state, handle, notify_path is not None, timeout_ms))
+
+    def notify_path(self, state: ProcessState) -> Optional[str]:
+        """Returns path of the notification socket, creating it when first needed. None if not available."""
+        if not self.notify_enabled:
+            return None
+        if not NotifyReceiver.SUPPORTED:
+            log.warning("Notification not supported on this platform, ignoring: process=%s", state.id)
+            return None
+        if self.notify_receiver is None:
+            try:
+                self.notify_receiver = NotifyReceiver(self.loop, self.handle_notify)
+            except OSError as ex:
+                log.error("Failed to create notification socket, ignoring notify: process=%s error=%s", state.id, ex)
+                return None
+        return self.notify_receiver.path
+
+    def close(self) -> None:
+        if self.notify_receiver is not None:
+            self.notify_receiver.close()
+            self.notify_receiver = None
+        self.notify_pids.clear()
+
+    async def watch_process(
+        self, state: ProcessState, handle: TaskHandle, command: list[str], notify_path: Optional[str]
+    ) -> None:
+        def started() -> None:
             log.info("Process started: process=%s pid=%s", state.id, handle.process.pid)
-        handle.watch_exit(lambda: self.post(lambda: self.handle_exited(state, handle)))
-        self.schedule(spec.start_time_ms / 1000, lambda: self.handle_running(state, handle))
+            if notify_path is not None:
+                self.notify_pids[handle.process.pid] = (state, handle)
+
+        try:
+            await handle.run(command, started, notify_path)
+            self.handle_exited(state, handle)
+        except Exception as ex:  # noqa
+            # reported right away, not when the task gets garbage collected
+            self.loop.call_exception_handler({
+                "message": f"Watching process failed: process={state.id}",
+                "exception": ex,
+            })
 
     def terminate_process(self, state: ProcessState) -> None:
         handle = state.handle
@@ -477,7 +581,43 @@ class Watcher:
                 log.warning("Process did not terminate, killing: process=%s", state.id)
                 handle.kill()
 
-        self.schedule(state.process.terminate_time_ms / 1000, kill_if_still_running)
+        handle.kill_timer = self.schedule(state.process.terminateTimeMs / 1000, kill_if_still_running)
+
+    def handle_notify(self, sender: int, fields: dict[str, str]) -> None:
+        """Handles sd_notify(3) message from the sender PID: the process itself or its living descendant."""
+        pid: Optional[int] = sender
+        for _ in range(64):
+            if pid is None or pid <= 1:
+                break
+            owner = self.notify_pids.get(pid)
+            if owner is not None:
+                self.handle_notification(owner[0], owner[1], fields)
+                return
+            pid = parent_pid(pid)
+        log.warning("Ignoring notification from unknown sender: pid=%d", sender)
+
+    def handle_notification(self, state: ProcessState, handle: TaskHandle, fields: dict[str, str]) -> None:
+        if state.handle is not handle:
+            return
+        if "STATUS" in fields:
+            log.info("Process status: process=%s status=%s", state.id, fields["STATUS"])
+        if fields.get("STOPPING") == "1":
+            log.info("Process stopping: process=%s", state.id)
+        if fields.get("READY") == "1":
+            if state.status == STARTING:
+                log.info("Process notified ready: process=%s", state.id)
+            self.handle_running(state, handle)
+
+    def handle_start_timeout(self, state: ProcessState, handle: TaskHandle, notify: bool, timeout_ms: int) -> None:
+        if notify:
+            if state.handle is handle and state.status == STARTING:
+                log.error("Process did not notify ready in time, restarting: process=%s timeoutMs=%d",
+                          state.id, timeout_ms)
+                if state.desired == RUNNING:
+                    state.desired = RESTART
+                self.request_review()
+            return
+        self.handle_running(state, handle)
 
     def handle_running(self, state: ProcessState, handle: TaskHandle) -> None:
         if state.handle is handle and state.status == STARTING:
@@ -488,6 +628,10 @@ class Watcher:
     def handle_exited(self, state: ProcessState, handle: TaskHandle) -> None:
         if state.handle is not handle:
             return
+        if handle.kill_timer is not None:
+            handle.kill_timer.cancel()
+        if handle.process is not None:
+            self.notify_pids.pop(handle.process.pid, None)
         if handle.error is not None:
             log.error("Process failed to start: process=%s error=%s", state.id, handle.error)
         else:
@@ -501,10 +645,6 @@ class Watcher:
         self.request_review()
 
     def handle_review(self) -> None:
-        if not self.need_review:
-            return
-        self.need_review = False
-
         for state in list(self.processes.values()):
             if state.desired == RUNNING:
                 if self.cancelling or state.handle is not None:
@@ -515,7 +655,7 @@ class Watcher:
                 ):
                     continue
                 if state.last_start is not None:
-                    delay = state.last_start + state.process.restart_delay_ms / 1000 - time.monotonic()
+                    delay = state.last_start + state.process.restartDelayMs / 1000 - self.loop.time()
                     if delay > 0:
                         self.schedule(delay, self.request_review)
                         continue
@@ -558,7 +698,7 @@ class Watcher:
 
     # -- state helpers ------------------------------------------------------
 
-    def apply_specification(self, specification: Specification, initial: bool) -> None:
+    def apply_specification(self, specification: Specification) -> None:
         self.properties = specification.properties
         for name, process in specification.processes.items():
             self.processes[name] = self.new_state(name, process)
@@ -572,11 +712,11 @@ class Watcher:
     def is_disabled(self, process: ProcessSpec) -> bool:
         if process.disabled:
             return True
-        if process.disable_property is not None and self.properties.get(process.disable_property, "").lower() == "true":
+        if process.disableProperty is not None and self.properties.get(process.disableProperty, "").lower() == "true":
             return True
-        if process.disable_file is not None and os.path.exists(process.disable_file):
+        if process.disableFile is not None and os.path.exists(process.disableFile):
             return True
-        if process.disable_os is not None and any(name in process.disable_os for name in os_names()):
+        if process.disableOs is not None and any(name in process.disableOs for name in os_names()):
             return True
         return False
 
@@ -591,8 +731,9 @@ class Main:
         self.properties: Optional[str] = None
         self.pid_file: Optional[str] = None
         self.auto_reload = False
+        self.no_notify = False
         self.watcher: Optional[Watcher] = None
-        self.signals: list[int] = []
+        self.failed = False
 
     def run(self, args: list[str]) -> int:
         exit_code = self.setup(args)
@@ -609,6 +750,8 @@ class Main:
         parser.add_argument("-p", "--properties", help="definition file of tasks")
         parser.add_argument("--auto-reload", action="store_true",
                             help="reload automatically when the spec or properties file changes")
+        parser.add_argument("--no-notify", action="store_true",
+                            help="ignore `notify` of the processes, even if supported by the platform")
         parser.add_argument("--pid-file", help="file to write the process-watcher PID to at start, removed on exit")
         parser.add_argument("--doc", action="store_true", help="prints concise documentation")
         try:
@@ -628,6 +771,7 @@ class Main:
         self.properties = ns.properties
         self.pid_file = ns.pid_file
         self.auto_reload = ns.auto_reload
+        self.no_notify = ns.no_notify
         return None
 
     def execute(self) -> int:
@@ -647,7 +791,7 @@ class Main:
         if pid_path is not None:
             pid_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
         try:
-            return self.execute_watcher(specification)
+            return asyncio.run(self.execute_watcher(specification))
         finally:
             if pid_path is not None:
                 try:
@@ -655,15 +799,38 @@ class Main:
                 except OSError as ex:
                     log.warning("Failed to delete PID file %s: %s", pid_path, ex)
 
+    @staticmethod
+    def register_signal(name: str, handler: Callable[[int], None]) -> bool:
+        """
+        Registers the handler to be called in the event loop. Returns false if the signal is not supported.
+
+        Uses the loop's own signal handling where available, falling back to signal.signal (Windows), whose
+        handlers run in the main thread and are handed over to the loop.
+        """
+        signo = getattr(signal, "SIG" + name, None)
+        if signo is None:
+            return False
+        loop = asyncio.get_running_loop()
+        try:
+            loop.add_signal_handler(signo, handler, signo)
+            return True
+        except NotImplementedError:
+            pass
+        except (ValueError, OSError, RuntimeError):
+            return False
+        try:
+            signal.signal(signo, lambda signum, frame: loop.call_soon_threadsafe(handler, signum))
+            return True
+        except (ValueError, OSError):
+            return False
+
     def install_signals(self) -> None:
-        for name in ("TERM", "INT"):
-            # handlers only post an event, the work is done in the main loop
-            if not SignalProcessor.tryRegisterHandler(name, lambda signum: self.watcher.post(lambda: self.handle_term(signum))):
+        # Windows delivers Ctrl+C as INT and Ctrl+Break as BREAK, TERM is only raised by the process itself
+        for name in ("TERM", "INT") + (("BREAK",) if IS_WINDOWS else ()):
+            if not self.register_signal(name, self.handle_term):
                 log.warning("%s signal handler not installed: not supported on this platform", name)
-        for name in ["HUP"]:
-            # handlers only post an event, the work is done in the main loop
-            if not SignalProcessor.tryRegisterHandler(name, lambda signum: self.watcher.post(lambda: self.handle_hup(signum))):
-                log.warning("%s signal handler not installed: not supported on this platform", name)
+        if not self.register_signal("HUP", self.handle_hup):
+            log.warning("HUP signal handler not installed: not supported on this platform")
 
     def handle_term(self, signum: int) -> None:
         log.info("Got %s signal", signal.Signals(signum).name[3:])
@@ -696,6 +863,7 @@ class Main:
                 self.reload_specification(1, AUTO_RELOAD_ATTEMPTS)
 
         class Handler(FileSystemEventHandler):
+            # runs in the observer's thread
             def on_any_event(self, event) -> None:
                 paths = {os.path.abspath(os.fsdecode(p)) for p in (event.src_path, getattr(event, "dest_path", None)) if p}
                 if event.event_type != "opened" and event.event_type != "closed_no_write" and paths & files:
@@ -710,16 +878,51 @@ class Main:
         observer.start()
         return observer
 
-    def execute_watcher(self, specification: Specification) -> int:
-        self.watcher = Watcher(specification)
+    @staticmethod
+    def install_child_watcher() -> None:
+        """
+        Makes asyncio detect child exits by SIGCHLD in the loop thread, with a waitpid() of each child.
+
+        The default watcher on platforms without pidfd (Cygwin, macOS) waits for each child in its own thread,
+        which does not work reliably everywhere (Cygwin): exits of some children are never noticed.
+        SafeChildWatcher is deprecated since Python 3.12 and removed in 3.14, where the default is kept.
+        """
+        if IS_WINDOWS:
+            return
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            watcher_class = getattr(asyncio, "SafeChildWatcher", None)
+            if watcher_class is None:
+                return
+            watcher = watcher_class()
+            watcher.attach_loop(asyncio.get_running_loop())
+            asyncio.set_child_watcher(watcher)
+
+    def handle_loop_error(self, loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        """
+        Called by asyncio for an exception in a callback or task. The state of the processes can no longer be
+        trusted then, so everything is terminated and the watcher exits with an error, rather than staying
+        around half working.
+        """
+        exception = context.get("exception")
+        log.error("Internal error: %s", context.get("message"), exc_info=exception)
+        if exception is not None and self.watcher is not None:
+            self.failed = True
+            self.watcher.fail()
+
+    async def execute_watcher(self, specification: Specification) -> int:
+        asyncio.get_running_loop().set_exception_handler(self.handle_loop_error)
+        self.install_child_watcher()
+        self.watcher = Watcher(specification, notify_enabled=not self.no_notify)
         self.install_signals()
         observer = self.start_file_observer() if self.auto_reload else None
         try:
-            self.watcher.run()
+            await self.watcher.run()
         finally:
+            self.watcher.close()
             if observer is not None:
                 observer.stop()
-        return 0
+        return 1 if self.failed else 0
 
     def reload_specification(self, attempt: int, attempts: int) -> None:
         """Reads the specification and passes it to the watcher, retrying later (without blocking) on failure."""

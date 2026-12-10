@@ -36,7 +36,7 @@ sudo apt -y install imagemagick
 sudo apt -y install texlive-extra-utils pdftk-java qpdf pdfgrep
 
 # Python general:
-sudo apt -y install python3 python3-pydantic
+sudo apt -y install python3 python3-pydantic python3-pip python3-venv
 sudo apt -y install python3-watchdog python3-json5
 
 # Perl general:

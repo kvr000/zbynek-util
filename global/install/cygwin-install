@@ -59,6 +59,7 @@ perl-IO-Compress-Zstd			\
 perl-Hash-Ordered			\
 python					\
 python3					\
+python3-pip				\
 qpdf					\
 rsync					\
 recode					\

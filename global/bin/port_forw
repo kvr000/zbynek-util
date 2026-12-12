@@ -4,34 +4,38 @@ use strict;
 use warnings;
 
 use IO::Socket::INET;
+use IO::Poll;
 
 our $src_port;
-our $dst_port;
+our $dst_addr;
 
 sub server($)
 {
 	my $src = shift;
 	my $dst;
 
+	my $poll = eval {
+		eval "use IO::Epoll";
+		IO::Epoll->new();
+	} || IO::Poll->new();
+
 	my $src_closed = 0;
 	my $dst_closed = 0;
 	
-	print(STDERR "failed to connect: $!\n"), return 1 if (!defined ($dst = IO::Socket::INET->new(Proto => 'tcp', PeerAddr => "localhost", PeerPort => $dst_port)));
+	die "failed to connect: $!\n" if (!defined ($dst = IO::Socket::INET->new(Proto => 'tcp', PeerAddr => $dst_addr)));
 
-	while (!$src_closed || $dst_closed) {
-		my ($rbits);
-		$rbits = "";
-		vec($rbits, fileno($src), 1) = 1 if (!$src_closed);
-		vec($rbits, fileno($dst), 1) = 1 if (!$dst_closed);
-
-		return 1 if (select($rbits, undef, undef, undef) < 0);
-		if (!$src_closed && vec($rbits, fileno($src), 1)) {
+	$poll->mask($src => POLLIN);
+	$poll->mask($dst => POLLIN);
+	while (!$src_closed || !$dst_closed) {
+		return 1 if $poll->poll(undef) <= 0;
+		if (!$src_closed && ($poll->events($src)&(POLLIN|POLLHUP)) != 0) {
 			my $e;
 			my $r;
 			return 1 if (!defined ($e = sysread($src, $r, 8192)));
 			if ($e == 0) {
 				$src_closed = 1;
 				shutdown($dst, 1);
+				$poll->remove($src);
 			}
 			else {
 				print("->: $r\n");
@@ -41,13 +45,14 @@ sub server($)
 				}
 			}
 		}
-		if (!$dst_closed && vec($rbits, fileno($dst), 1)) {
+		if (!$dst_closed && ($poll->events($dst)&(POLLIN|POLLHUP)) != 0) {
 			my $e;
 			my $r;
 			return 1 if (!defined ($e = sysread($dst, $r, 8192)));
 			if ($e == 0) {
-				$src_closed = 1;
+				$dst_closed = 1;
 				shutdown($src, 1);
+				$poll->remove($dst);
 			}
 			else {
 				print("<-: $r\n");
@@ -61,10 +66,10 @@ sub server($)
 	return 0;
 }
 
-die "Usage: $0 source-port dest-port\n" if ($#ARGV != 1);
+die "Usage: $0 source-port dest-addr\n" if ($#ARGV != 1);
 
 $src_port = $ARGV[0];
-$dst_port = $ARGV[1];
+$dst_addr = $ARGV[1]; $dst_addr = "localhost:$dst_addr" unless ($dst_addr =~ m/:/);
 
 my $lsock = IO::Socket::INET->new(Listen => 127, Proto => 'tcp', LocalPort => $src_port, ReuseAddr => 1);
 

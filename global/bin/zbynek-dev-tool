@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import datetime
 import errno
 import fnmatch
@@ -38,12 +39,12 @@ import queue
 import re
 import select
 import shutil
+import signal
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 
@@ -1238,14 +1239,11 @@ class ParallelCommand(MainSubCommand):
     SUCCESS_COLOR = "34"
     FAILURE_COLOR = "31"
     RESET = "\033[0m"
+    READ_SIZE = 4096
 
     def __init__(self, parent):
         super().__init__(parent)
         self.main = parent
-        self.output_lock = threading.Lock()
-        self.processes: set[subprocess.Popen] = set()
-        self.processes_lock = threading.Lock()
-        self.interrupted = threading.Event()
 
     def setup(self, args) -> int | None:
         parser = argparse.ArgumentParser(prog=args[0], description="Run commands read from input in parallel, prefixing their output with the command tag")
@@ -1300,60 +1298,64 @@ class ParallelCommand(MainSubCommand):
             return 1
 
         self.tag_colors = {index: self.TAG_COLORS[index % len(self.TAG_COLORS)] for index in range(len(commands))}
-        results: list[tuple[int, list[tuple[bool, bytes, float]]] | None] = [None] * len(commands)
-        finished: dict[int, float] = {}
-        pending: queue.Queue = queue.Queue()
-        for index, (tag, command) in enumerate(commands):
-            pending.put(index)
 
-        def worker() -> None:
-            while not self.interrupted.is_set():
-                try:
-                    index = pending.get_nowait()
-                except queue.Empty:
-                    return
-                tag, command = commands[index]
-                results[index] = self.run_one(index, tag, command)
-                finished[index] = time.time()
-                if results[index][0] != 0:
-                    self.report_failure(tag, command, results[index][0], finished[index])
-                else:
-                    self.report_success(tag, command, finished[index])
-
-        threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(self.jobs, len(commands)))]
-        for thread in threads:
-            thread.start()
         try:
-            for thread in threads:
-                # timeout keeps the main thread interruptible on Windows
-                while thread.is_alive():
-                    thread.join(0.5)
-        except KeyboardInterrupt:
-            self.interrupted.set()
-            with self.processes_lock:
-                for process in self.processes:
-                    try:
-                        process.terminate()
-                    except OSError:
-                        pass
-            for thread in threads:
-                thread.join()
+            results = asyncio.run(self.run_all(commands))
+        except (KeyboardInterrupt, asyncio.CancelledError):
             return 130
+        except BrokenPipeError:
+            # reader of our output is gone, prevent another failure while flushing on exit
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+            return 1
 
         exit_code = 0 if valid else 1
-        for result in results:
-            if result is not None:
-                exit_code = max(exit_code, result[0])
+        for code, _, _ in results:
+            exit_code = max(exit_code, code)
 
         if self.errors:
-            for index, ((tag, command), result) in enumerate(zip(commands, results)):
-                if result is None or result[0] == 0:
+            for index, ((tag, command), (code, saved, finished)) in enumerate(zip(commands, results)):
+                if code == 0:
                     continue
-                for is_stderr, line, timestamp in result[1]:
+                for is_stderr, line, timestamp in saved:
                     self.write_prefixed(index, tag, is_stderr, line, timestamp)
-                self.report_failure(tag, command, result[0], finished[index])
+                self.report_failure(tag, command, code, finished)
 
         return exit_code
+
+    async def run_all(self, commands: list[tuple[str, str]]) -> list[tuple[int, list[tuple[bool, bytes, float]], float]]:
+        # created here, as before Python 3.10 it binds to the event loop current at construction
+        slots = asyncio.Semaphore(self.jobs)
+        tasks = [asyncio.create_task(self.run_one(slots, index, tag, command)) for index, (tag, command) in enumerate(commands)]
+
+        # Cancel only this task on Ctrl-C: the default handling would also cancel the output
+        # readers, losing the rest of the output. Second Ctrl-C stops waiting for it.
+        loop = asyncio.get_running_loop()
+        main_task = asyncio.current_task()
+        previous_handler = signal.signal(signal.SIGINT, lambda *_: loop.call_soon_threadsafe(main_task.cancel))
+        try:
+            if tasks:
+                # unlike gather(), wait() does not cancel the tasks when cancelled itself
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        except asyncio.CancelledError:
+            for task in tasks:
+                task.cancel()
+            await asyncio.wait(tasks)
+            raise
+        finally:
+            signal.signal(signal.SIGINT, previous_handler)
+
+        failure = next((task.exception() for task in tasks if task.done() and task.exception()), None)
+        if failure:
+            for task in tasks:
+                task.cancel()
+            await asyncio.wait(tasks)
+            for task in tasks:
+                if not task.cancelled():
+                    task.exception()
+            raise failure
+        return [task.result() for task in tasks]
 
     def status_prefix(self, timestamp: float) -> str:
         return self.format_timestamp(timestamp) + " " if self.time or self.datetime else ""
@@ -1366,9 +1368,8 @@ class ParallelCommand(MainSubCommand):
 
     def write(self, is_stderr: bool, data: bytes) -> None:
         stream = sys.stderr.buffer if is_stderr else sys.stdout.buffer
-        with self.output_lock:
-            stream.write(data)
-            stream.flush()
+        stream.write(data)
+        stream.flush()
 
     def format_timestamp(self, timestamp: float) -> str:
         moment = datetime.datetime.fromtimestamp(timestamp, datetime.timezone.utc if self.utc else None)
@@ -1387,40 +1388,83 @@ class ParallelCommand(MainSubCommand):
             prefix = f"\033[{self.tag_colors[index]}m{prefix}{self.RESET}"
         self.write(is_stderr, prefix.encode() + self.separator.encode() + line)
 
-    def run_one(self, index: int, tag: str, command: str) -> tuple[int, list[tuple[bool, bytes, float]]]:
+    async def run_one(self, slots: asyncio.Semaphore, index: int, tag: str, command: str) -> tuple[int, list[tuple[bool, bytes, float]], float]:
+        """
+        Runs single command once a job slot is free, returns its exit code, its saved output
+        (only with --errors) and the time it finished.
+        """
         saved: list[tuple[bool, bytes, float]] = []
+        process: asyncio.subprocess.Process | None = None
+        output_error: OSError | None = None
 
-        def pump(pipe, is_stderr: bool) -> None:
-            for line in iter(pipe.readline, b""):
-                timestamp = time.time()
-                self.write_prefixed(index, tag, is_stderr, line, timestamp)
-                if self.errors:
-                    saved.append((is_stderr, line if line.endswith(b"\n") else line + b"\n", timestamp))
-            pipe.close()
-
-        try:
-            process = subprocess.Popen(command, shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        except OSError as e:
-            message = f"failed to start command: {e}\n".encode()
+        def emit(is_stderr: bool, line: bytes) -> None:
+            nonlocal output_error
             timestamp = time.time()
-            self.write_prefixed(index, tag, True, message, timestamp)
-            return 127, [(True, message, timestamp)]
+            try:
+                self.write_prefixed(index, tag, is_stderr, line, timestamp)
+            except OSError as e:
+                # our own output failed: stop the command but keep draining its pipes
+                if output_error is None and process is not None:
+                    self.terminate(process)
+                output_error = e
+                return
+            if self.errors:
+                saved.append((is_stderr, line if line.endswith(b"\n") else line + b"\n", timestamp))
 
-        with self.processes_lock:
-            self.processes.add(process)
-        readers = [threading.Thread(target=pump, args=(process.stdout, False), daemon=True),
-                   threading.Thread(target=pump, args=(process.stderr, True), daemon=True)]
-        for reader in readers:
-            reader.start()
-        code = process.wait()
-        for reader in readers:
-            reader.join()
-        with self.processes_lock:
-            self.processes.discard(process)
+        async def pump(stream: asyncio.StreamReader, is_stderr: bool) -> None:
+            # not using readline(), which fails on lines longer than the stream limit (64 KiB)
+            partial: list[bytes] = []
+            while chunk := await stream.read(self.READ_SIZE):
+                first, *rest = chunk.split(b"\n")
+                partial.append(first)
+                if rest:
+                    emit(is_stderr, b"".join(partial) + b"\n")
+                    for line in rest[:-1]:
+                        emit(is_stderr, line + b"\n")
+                    partial = [rest[-1]]
+            if line := b"".join(partial):
+                emit(is_stderr, line)
 
+        async with slots:
+            try:
+                process = await asyncio.create_subprocess_shell(command, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            except OSError as e:
+                emit(True, f"failed to start command: {e}\n".encode())
+                code = 127
+            else:
+                pumps = asyncio.gather(pump(process.stdout, False), pump(process.stderr, True))
+                try:
+                    # shielded, so the remaining output is still forwarded after an interrupt
+                    await asyncio.shield(pumps)
+                    code = self.exit_status(await process.wait())
+                except asyncio.CancelledError:
+                    self.terminate(process)
+                    await pumps
+                    self.report_failure(tag, command, self.exit_status(await process.wait()), time.time())
+                    raise
+
+        if output_error is not None:
+            raise output_error
+
+        finished = time.time()
+        if code != 0:
+            self.report_failure(tag, command, code, finished)
+        else:
+            self.report_success(tag, command, finished)
+        return code, saved, finished
+
+    @staticmethod
+    def terminate(process: asyncio.subprocess.Process) -> None:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+
+    @staticmethod
+    def exit_status(code: int) -> int:
         if code < 0:
             code = 128 - code
-        return min(code, 255), saved
+        return min(code, 255)
 
 
 class Main(Command):
